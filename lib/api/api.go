@@ -43,6 +43,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/syncthing/syncthing/internal/db"
+	"github.com/syncthing/syncthing/internal/itererr"
 	"github.com/syncthing/syncthing/internal/slogutil"
 	"github.com/syncthing/syncthing/lib/build"
 	"github.com/syncthing/syncthing/lib/config"
@@ -73,27 +74,30 @@ const (
 type service struct {
 	suture.Service
 
-	id                   protocol.DeviceID
-	cfg                  config.Wrapper
-	statics              *staticsServer
-	model                model.Model
-	eventSubs            map[events.EventType]events.BufferedSubscription
-	eventSubsMut         sync.Mutex
-	evLogger             events.Logger
-	discoverer           discover.Manager
-	connectionsService   connections.Service
-	fss                  model.FolderSummaryService
-	urService            *ur.Service
-	noUpgrade            bool
-	tlsDefaultCommonName string
-	configChanged        chan struct{} // signals intentional listener close due to config change
-	started              chan string   // signals startup complete by sending the listener address, for testing only
-	startedOnce          chan struct{} // the service has started successfully at least once
-	startupErr           error
-	listenerAddr         net.Addr
-	exitChan             chan *svcutil.FatalErr
-	miscDB               *db.Typed
-	shutdownTimeout      time.Duration
+	id                      protocol.DeviceID
+	cfg                     config.Wrapper
+	statics                 *staticsServer
+	model                   model.Model
+	eventSubs               map[events.EventType]events.BufferedSubscription
+	eventSubsMut            sync.Mutex
+	syncedFilesAnalyticsMut sync.RWMutex
+	syncedFilesAnalytics    map[string]int64
+	syncedFilesAnalyticsErr error
+	evLogger                events.Logger
+	discoverer              discover.Manager
+	connectionsService      connections.Service
+	fss                     model.FolderSummaryService
+	urService               *ur.Service
+	noUpgrade               bool
+	tlsDefaultCommonName    string
+	configChanged           chan struct{} // signals intentional listener close due to config change
+	started                 chan string   // signals startup complete by sending the listener address, for testing only
+	startedOnce             chan struct{} // the service has started successfully at least once
+	startupErr              error
+	listenerAddr            net.Addr
+	exitChan                chan *svcutil.FatalErr
+	miscDB                  *db.Typed
+	shutdownTimeout         time.Duration
 
 	guiErrors slogutil.Recorder
 	systemLog slogutil.Recorder
@@ -117,6 +121,7 @@ func New(id protocol.DeviceID, cfg config.Wrapper, assetDir, tlsDefaultCommonNam
 			DefaultEventMask: defaultSub,
 			DiskEventMask:    diskSub,
 		},
+		syncedFilesAnalytics: make(map[string]int64),
 		evLogger:             evLogger,
 		discoverer:           discoverer,
 		connectionsService:   connectionsService,
@@ -247,6 +252,8 @@ func (s *service) Serve(ctx context.Context) error {
 	s.cfg.Subscribe(s)
 	defer s.cfg.Unsubscribe(s)
 
+	s.startSyncedFilesAnalytics(ctx)
+
 	restMux := httprouter.New()
 
 	// The GET handlers
@@ -284,6 +291,12 @@ func (s *service) Serve(ctx context.Context) error {
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/loglevels", s.getSystemDebug)           // -
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/log", s.getSystemLog)                   // [since]
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/log.txt", s.getSystemLogTxt)            // [since]
+
+	restMux.HandlerFunc(
+		http.MethodGet,
+		"/rest/stats/get_synced_files_analytics",
+		s.getSyncedFilesAnalytics,
+	)
 
 	// The POST handlers
 	restMux.HandlerFunc(http.MethodPost, "/rest/db/prio", s.postDBPrio)                          // folder file
@@ -913,6 +926,129 @@ func (s *service) getFolderStats(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	sendJSON(w, stats)
+}
+
+type syncedFileAnalyticsResponse struct {
+	Analytics []syncedFileAnalyticsEntry `json:"analytics"`
+}
+
+type syncedFileAnalyticsEntry struct {
+	Type     string `json:"type"`
+	DataSize string `json:"data_size"`
+}
+
+func (s *service) getSyncedFilesAnalytics(w http.ResponseWriter, _ *http.Request) {
+	s.syncedFilesAnalyticsMut.RLock()
+	if s.syncedFilesAnalyticsErr != nil {
+		err := s.syncedFilesAnalyticsErr
+		s.syncedFilesAnalyticsMut.RUnlock()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	entries := make([]syncedFileAnalyticsEntry, 0, len(s.syncedFilesAnalytics))
+	for ext, size := range s.syncedFilesAnalytics {
+		entries = append(entries, syncedFileAnalyticsEntry{
+			Type:     ext,
+			DataSize: formatSyncedAnalyticsSize(size),
+		})
+	}
+	s.syncedFilesAnalyticsMut.RUnlock()
+
+	slices.SortFunc(entries, func(a, b syncedFileAnalyticsEntry) int {
+		return cmp.Compare(a.Type, b.Type)
+	})
+
+	sendJSON(w, syncedFileAnalyticsResponse{Analytics: entries})
+}
+
+func (s *service) startSyncedFilesAnalytics(ctx context.Context) {
+	s.refreshSyncedFilesAnalytics()
+
+	sub := s.getEventSub(events.ItemFinished | events.LocalIndexUpdated | events.RemoteIndexUpdated | events.FolderSummary | events.FolderCompletion | events.StateChanged)
+	go s.watchSyncedFilesAnalytics(ctx, sub)
+}
+
+func (s *service) watchSyncedFilesAnalytics(ctx context.Context, sub events.BufferedSubscription) {
+	since := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		evs := sub.Since(since, nil, time.Second)
+		if len(evs) == 0 {
+			continue
+		}
+		for _, ev := range evs {
+			if ev.SubscriptionID > since {
+				since = ev.SubscriptionID
+			}
+		}
+		s.refreshSyncedFilesAnalytics()
+	}
+}
+
+func (s *service) refreshSyncedFilesAnalytics() {
+	bytesByType, err := s.collectSyncedFilesAnalytics()
+	s.syncedFilesAnalyticsMut.Lock()
+	defer s.syncedFilesAnalyticsMut.Unlock()
+
+	if err != nil {
+		s.syncedFilesAnalyticsErr = err
+		return
+	}
+
+	s.syncedFilesAnalytics = bytesByType
+	s.syncedFilesAnalyticsErr = nil
+}
+
+func (s *service) collectSyncedFilesAnalytics() (map[string]int64, error) {
+	bytesByType := make(map[string]int64)
+	for _, folder := range s.cfg.FolderList() {
+		files, closeFn := s.model.AllGlobalFiles(folder.ID)
+		if files == nil {
+			if closeFn != nil {
+				if err := closeFn(); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		for file, err := range itererr.Zip(files, closeFn) {
+			if err != nil {
+				return nil, err
+			}
+			if file.Deleted || file.IsDirectory() || file.Size <= 0 {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(file.Name))
+			if ext == "" {
+				continue
+			}
+			bytesByType[ext] += file.Size
+		}
+	}
+	return bytesByType, nil
+}
+
+func formatSyncedAnalyticsSize(size int64) string {
+	const unit = 1024
+	if size < unit {
+		return fmt.Sprintf("%dB", size)
+	}
+
+	value := float64(size)
+	units := []string{"KB", "MB", "GB", "TB"}
+	for _, suffix := range units {
+		value /= unit
+		if value < unit || suffix == units[len(units)-1] {
+			return fmt.Sprintf("%.1f%s", value, suffix)
+		}
+	}
+	return fmt.Sprintf("%dB", size)
 }
 
 func (s *service) getDBFile(w http.ResponseWriter, r *http.Request) {
