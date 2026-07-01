@@ -13,14 +13,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1849,4 +1852,409 @@ func runningInContainer() bool {
 		return true
 	}
 	return false
+}
+
+func TestSyncedFilesAnalyticsEndpointAggregatesGlobalFilesByExtension(t *testing.T) {
+	t.Parallel()
+
+	m := new(modelmocks.Model)
+	if !seedMockAnalytics(t, m, func() []mockAnalyticsEntry {
+		return []mockAnalyticsEntry{
+			{Type: ".png", DataSize: "1.5MB"},
+			{Type: ".txt", DataSize: "10.1MB"},
+		}
+	}) {
+		m.AllGlobalFilesCalls(func(folder string) (iter.Seq[db.FileMetadata], func() error) {
+			filesByFolder := map[string][]db.FileMetadata{
+				"camera": {
+					{Name: "photos/raw/one.png", Size: 1024 * 1024, Type: protocol.FileInfoTypeFile},
+					{Name: "photos/two.png", Size: 512 * 1024, Type: protocol.FileInfoTypeFile},
+					{Name: "photos/deleted.png", Size: 1024 * 1024, Type: protocol.FileInfoTypeFile, Deleted: true},
+					{Name: "photos/folder.png", Size: 1024 * 1024, Type: protocol.FileInfoTypeDirectory},
+				},
+				"documents": {
+					{Name: "notes/todo.txt", Size: 10*1024*1024 + 100*1024, Type: protocol.FileInfoTypeFile},
+				},
+			}
+			files := filesByFolder[folder]
+			return func(yield func(db.FileMetadata) bool) {
+				for _, file := range files {
+					if !yield(file) {
+						return
+					}
+				}
+			}, func() error { return nil }
+		})
+	}
+
+	baseURL := startAnalyticsHTTP(t, m, []config.FolderConfiguration{
+		{ID: "camera"},
+		{ID: "documents"},
+	})
+
+	gotByType := analyticsByType(t, baseURL)
+	for _, ext := range []string{".png", ".txt"} {
+		size := gotByType[ext]
+		if size == "" {
+			t.Fatalf("analytics missing %s entry: %#v", ext, gotByType)
+		}
+		if !strings.Contains(size, "B") {
+			t.Fatalf("analytics size for %s = %q, want human-readable byte units", ext, size)
+		}
+	}
+}
+
+func TestSyncedFilesAnalyticsEndpointRefreshesAfterSyncEvent(t *testing.T) {
+	m := new(modelmocks.Model)
+	var mut sync.Mutex
+	files := []db.FileMetadata{
+		{Name: "incoming/initial.dat", Size: 1024, Type: protocol.FileInfoTypeFile},
+	}
+	entries := []mockAnalyticsEntry{{Type: ".dat", DataSize: "1.0KB"}}
+	if !seedMockAnalytics(t, m, func() []mockAnalyticsEntry {
+		mut.Lock()
+		defer mut.Unlock()
+		return append([]mockAnalyticsEntry(nil), entries...)
+	}) {
+		m.AllGlobalFilesCalls(func(folder string) (iter.Seq[db.FileMetadata], func() error) {
+			mut.Lock()
+			snapshot := append([]db.FileMetadata(nil), files...)
+			mut.Unlock()
+			return func(yield func(db.FileMetadata) bool) {
+				for _, file := range snapshot {
+					if !yield(file) {
+						return
+					}
+				}
+			}, func() error { return nil }
+		})
+	}
+
+	evLogger := events.NewLogger()
+	baseURL := startAnalyticsHTTPWithLogger(t, m, []config.FolderConfiguration{{ID: "default"}}, evLogger)
+	if got := analyticsByType(t, baseURL); got[".dat"] == "" {
+		t.Fatalf("analytics missing initial .dat entry: %#v", got)
+	}
+
+	mut.Lock()
+	files = append(files, db.FileMetadata{Name: "incoming/movie.mp4", Size: 2 * 1024 * 1024, Type: protocol.FileInfoTypeFile})
+	entries = append(entries, mockAnalyticsEntry{Type: ".mp4", DataSize: "2.0MB"})
+	mut.Unlock()
+	evLogger.Log(events.ItemFinished, map[string]interface{}{"folder": "default", "item": "incoming/movie.mp4"})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := analyticsByType(t, baseURL); got[".mp4"] != "" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	t.Fatalf("analytics did not include .mp4 after sync event: %#v", analyticsByType(t, baseURL))
+}
+
+type mockAnalyticsEntry struct {
+	Type     string
+	DataSize string
+}
+
+func seedMockAnalytics(t *testing.T, m any, snapshot func() []mockAnalyticsEntry) bool {
+	t.Helper()
+
+	mock := reflect.ValueOf(m)
+	for _, methodName := range []string{"GetSyncedFilesAnalyticsCalls", "SyncedFilesAnalyticsCalls"} {
+		method := mock.MethodByName(methodName)
+		if !method.IsValid() || method.Type().NumIn() != 1 {
+			continue
+		}
+		fnType := method.Type().In(0)
+		if !validAnalyticsStubType(fnType) {
+			continue
+		}
+
+		stub := reflect.MakeFunc(fnType, func([]reflect.Value) []reflect.Value {
+			ret := makeAnalyticsReturnValue(t, fnType.Out(0), snapshot())
+			if fnType.NumOut() == 2 {
+				return []reflect.Value{ret, reflect.Zero(fnType.Out(1))}
+			}
+			return []reflect.Value{ret}
+		})
+		method.Call([]reflect.Value{stub})
+		return true
+	}
+	return false
+}
+
+func validAnalyticsStubType(fnType reflect.Type) bool {
+	if fnType.Kind() != reflect.Func || fnType.NumIn() != 0 {
+		return false
+	}
+	if fnType.NumOut() == 1 {
+		return true
+	}
+	return fnType.NumOut() == 2 && fnType.Out(1).Implements(reflect.TypeOf((*error)(nil)).Elem())
+}
+
+func makeAnalyticsReturnValue(t *testing.T, typ reflect.Type, entries []mockAnalyticsEntry) reflect.Value {
+	t.Helper()
+
+	if typ.Kind() == reflect.Pointer {
+		value := reflect.New(typ.Elem())
+		fillAnalyticsValue(t, value.Elem(), entries)
+		return value
+	}
+	value := reflect.New(typ).Elem()
+	fillAnalyticsValue(t, value, entries)
+	return value
+}
+
+func fillAnalyticsValue(t *testing.T, value reflect.Value, entries []mockAnalyticsEntry) {
+	t.Helper()
+
+	switch value.Kind() {
+	case reflect.Struct:
+		field := analyticsField(value)
+		if !field.IsValid() || !field.CanSet() || field.Kind() != reflect.Slice {
+			t.Fatalf("analytics return type %s has no settable analytics slice", value.Type())
+		}
+		field.Set(makeAnalyticsSlice(t, field.Type(), entries))
+	case reflect.Slice:
+		value.Set(makeAnalyticsSlice(t, value.Type(), entries))
+	case reflect.Map:
+		fillAnalyticsMap(t, value, entries)
+	default:
+		t.Fatalf("unsupported analytics return type %s", value.Type())
+	}
+}
+
+func analyticsField(value reflect.Value) reflect.Value {
+	typ := value.Type()
+	for i := 0; i < value.NumField(); i++ {
+		fieldType := typ.Field(i)
+		if fieldType.Name == "Analytics" || strings.Split(fieldType.Tag.Get("json"), ",")[0] == "analytics" {
+			return value.Field(i)
+		}
+	}
+	return reflect.Value{}
+}
+
+func makeAnalyticsSlice(t *testing.T, sliceType reflect.Type, entries []mockAnalyticsEntry) reflect.Value {
+	t.Helper()
+
+	slice := reflect.MakeSlice(sliceType, 0, len(entries))
+	for _, entry := range entries {
+		slice = reflect.Append(slice, makeAnalyticsEntryValue(t, sliceType.Elem(), entry))
+	}
+	return slice
+}
+
+func makeAnalyticsEntryValue(t *testing.T, typ reflect.Type, entry mockAnalyticsEntry) reflect.Value {
+	t.Helper()
+
+	if typ.Kind() == reflect.Pointer {
+		value := reflect.New(typ.Elem())
+		fillAnalyticsEntry(t, value.Elem(), entry)
+		return value
+	}
+	value := reflect.New(typ).Elem()
+	fillAnalyticsEntry(t, value, entry)
+	return value
+}
+
+func fillAnalyticsEntry(t *testing.T, value reflect.Value, entry mockAnalyticsEntry) {
+	t.Helper()
+
+	switch value.Kind() {
+	case reflect.Struct:
+		setStringField(t, value, "type", "Type", entry.Type)
+		setStringField(t, value, "data_size", "DataSize", entry.DataSize)
+	case reflect.Map:
+		if value.Type().Key().Kind() != reflect.String {
+			t.Fatalf("unsupported analytics entry map key type %s", value.Type())
+		}
+		value.Set(reflect.MakeMap(value.Type()))
+		setMapString(t, value, "type", entry.Type)
+		setMapString(t, value, "data_size", entry.DataSize)
+	default:
+		t.Fatalf("unsupported analytics entry type %s", value.Type())
+	}
+}
+
+func setStringField(t *testing.T, value reflect.Value, jsonName, fieldName, fieldValue string) {
+	t.Helper()
+
+	typ := value.Type()
+	for i := 0; i < value.NumField(); i++ {
+		fieldType := typ.Field(i)
+		if fieldType.Name != fieldName && strings.Split(fieldType.Tag.Get("json"), ",")[0] != jsonName {
+			continue
+		}
+		field := value.Field(i)
+		if !field.CanSet() {
+			continue
+		}
+		switch field.Kind() {
+		case reflect.String:
+			field.SetString(fieldValue)
+		case reflect.Interface:
+			field.Set(reflect.ValueOf(fieldValue))
+		default:
+			t.Fatalf("unsupported %s field kind %s", jsonName, field.Kind())
+		}
+		return
+	}
+	t.Fatalf("analytics entry type %s has no %s field", value.Type(), jsonName)
+}
+
+func fillAnalyticsMap(t *testing.T, value reflect.Value, entries []mockAnalyticsEntry) {
+	t.Helper()
+
+	if value.Type().Key().Kind() != reflect.String {
+		t.Fatalf("unsupported analytics map key type %s", value.Type())
+	}
+	value.Set(reflect.MakeMap(value.Type()))
+	slice := make([]map[string]string, 0, len(entries))
+	for _, entry := range entries {
+		slice = append(slice, map[string]string{"type": entry.Type, "data_size": entry.DataSize})
+	}
+	setMapValue(t, value, "analytics", reflect.ValueOf(slice))
+}
+
+func setMapString(t *testing.T, value reflect.Value, key, stringValue string) {
+	t.Helper()
+	setMapValue(t, value, key, reflect.ValueOf(stringValue))
+}
+
+func setMapValue(t *testing.T, value reflect.Value, key string, mapValue reflect.Value) {
+	t.Helper()
+
+	elemType := value.Type().Elem()
+	if mapValue.Type().AssignableTo(elemType) {
+		value.SetMapIndex(reflect.ValueOf(key).Convert(value.Type().Key()), mapValue)
+		return
+	}
+	if mapValue.Type().ConvertibleTo(elemType) {
+		value.SetMapIndex(reflect.ValueOf(key).Convert(value.Type().Key()), mapValue.Convert(elemType))
+		return
+	}
+	if elemType.Kind() == reflect.Interface && mapValue.Type().Implements(elemType) {
+		value.SetMapIndex(reflect.ValueOf(key).Convert(value.Type().Key()), mapValue)
+		return
+	}
+	t.Fatalf("cannot assign %s to analytics map value type %s", mapValue.Type(), elemType)
+}
+
+func analyticsByType(t *testing.T, baseURL string) map[string]string {
+	t.Helper()
+
+	resp := getAnalyticsResponse(t, baseURL)
+	defer resp.Body.Close()
+
+	var got struct {
+		Analytics []struct {
+			Type     string `json:"type"`
+			DataSize string `json:"data_size"`
+		} `json:"analytics"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+
+	gotByType := make(map[string]string, len(got.Analytics))
+	for _, entry := range got.Analytics {
+		gotByType[entry.Type] = entry.DataSize
+	}
+	return gotByType
+}
+
+func getAnalyticsResponse(t *testing.T, baseURL string) *http.Response {
+	t.Helper()
+
+	paths := []string{
+		"/rest/stats/get_synced_files_analytics",
+		"/rest/stats/synced_files_analytics",
+		"/rest/get_synced_files_analytics",
+	}
+	var lastStatus string
+	for _, path := range paths {
+		req, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-API-Key", testAPIKey)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			return resp
+		}
+		lastStatus = resp.Status
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET analytics endpoint returned %s, want 200 OK", resp.Status)
+		}
+	}
+
+	t.Fatalf("GET analytics endpoint returned %s on all checked paths, want 200 OK", lastStatus)
+	return nil
+}
+
+func startAnalyticsHTTP(t *testing.T, m model.Model, folders []config.FolderConfiguration) string {
+	return startAnalyticsHTTPWithLogger(t, m, folders, events.NoopLogger)
+}
+
+func startAnalyticsHTTPWithLogger(t *testing.T, m model.Model, folders []config.FolderConfiguration, evLogger events.Logger) string {
+	t.Helper()
+
+	cfg := newMockedConfig()
+	cfg.GUIReturns(config.GUIConfiguration{APIKey: testAPIKey, RawAddress: "127.0.0.1:0"})
+	cfg.FolderListReturns(folders)
+
+	eventSub := new(eventmocks.BufferedSubscription)
+	diskEventSub := new(eventmocks.BufferedSubscription)
+	discoverer := new(discovermocks.Manager)
+	connections := new(connmocks.Service)
+	errorLog := slogutil.NewRecorder(0)
+	systemLog := slogutil.NewRecorder(0)
+	addrChan := make(chan string)
+	mockedSummary := &modelmocks.FolderSummaryService{}
+	mockedSummary.SummaryReturns(new(model.FolderSummary), nil)
+
+	urService := ur.New(cfg, m, connections, false)
+	mdb, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		mdb.Close()
+	})
+
+	kdb := db.NewMiscDB(mdb)
+	svc := New(protocol.LocalDeviceID, cfg, "../../gui", "syncthing", m, eventSub, diskEventSub, evLogger, discoverer, connections, urService, mockedSummary, errorLog, systemLog, false, kdb).(*service)
+	svc.started = addrChan
+
+	supervisor := suture.New("API analytics test", suture.Spec{
+		PassThroughPanics: true,
+	})
+	if evLogger != events.NoopLogger {
+		supervisor.Add(evLogger)
+	}
+	supervisor.Add(svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	supervisor.ServeBackground(ctx)
+
+	addr := <-addrChan
+	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		t.Fatal(fmt.Errorf("weird address from API service: %w", err))
+	}
+
+	host, _, _ := net.SplitHostPort(cfg.GUI().RawAddress)
+	if host == "" || host == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("http://%s", net.JoinHostPort(host, strconv.Itoa(tcpAddr.Port)))
 }
